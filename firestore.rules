@@ -1,0 +1,176 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role == 'admin';
+    }
+
+    function isOrganizationAdmin(orgId) {
+      return isSignedIn() && orgId is string && orgId.size() > 0 && (
+        isAdmin() ||
+        (
+          'organizationId' in request.auth.token &&
+          request.auth.token.organizationId == orgId &&
+          'role' in request.auth.token &&
+          request.auth.token.role in ['org_admin', 'owner', 'admin']
+        ) ||
+        (
+          exists(/databases/$(database)/documents/organizations/$(orgId)/members/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/organizations/$(orgId)/members/$(request.auth.uid)).data.role in ['owner', 'admin']
+        )
+      );
+    }
+
+    function isBountyOwner(bountyData) {
+      return isSignedIn() &&
+        'ownerUid' in bountyData &&
+        bountyData.ownerUid is string &&
+        bountyData.ownerUid == request.auth.uid;
+    }
+
+    function isAuthorizedReviewer(bountyId) {
+      let bountyPath = /databases/$(database)/documents/bounties/$(bountyId);
+      let bounty = get(bountyPath).data;
+      return isSignedIn() &&
+        bountyId is string &&
+        exists(bountyPath) && (
+          isAdmin() ||
+          isOrganizationAdmin(bounty.organizationId) ||
+          isBountyOwner(bounty) ||
+          (
+            'organizationId' in request.auth.token &&
+            request.auth.token.organizationId == bounty.organizationId
+          ) ||
+          (
+            'reviewerUids' in bounty &&
+            bounty.reviewerUids is list &&
+            request.auth.uid in bounty.reviewerUids
+          )
+        );
+    }
+
+    // Trusted organization membership records: browser clients cannot self-promote.
+    match /organizations/{orgId}/members/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isOrganizationAdmin(orgId));
+      allow write: if false;
+    }
+
+    // Authoritative Oracle records: browser clients can NEVER write directly.
+    match /oracle_executions/{executionId} {
+      allow read: if isSignedIn() &&
+        'bountyId' in resource.data &&
+        resource.data.bountyId != null &&
+        isAuthorizedReviewer(resource.data.bountyId);
+      allow write: if false;
+    }
+
+    match /oracle_idempotency/{docId} {
+      allow read, write: if false;
+    }
+
+    match /oracle_report_locks/{reportId} {
+      allow read, write: if false;
+    }
+
+    match /oracle_hmac_nonces/{nonceId} {
+      allow read, write: if false;
+    }
+
+    match /bounties/{bountyId} {
+      allow read: if true;
+
+      // Only authorized organization owners/admins (or platform admins) can create bounties.
+      allow create: if isSignedIn() &&
+        'organizationId' in request.resource.data &&
+        request.resource.data.organizationId is string &&
+        request.resource.data.organizationId.size() > 0 &&
+        isOrganizationAdmin(request.resource.data.organizationId) &&
+        (isAdmin() || ('ownerUid' in request.resource.data && request.resource.data.ownerUid == request.auth.uid)) &&
+        (!('reviewerUids' in request.resource.data) || request.resource.data.reviewerUids is list);
+
+      // Only authorized organization admins or the bounty owner can update a bounty.
+      // organizationId is immutable after creation; ownerUid and reviewerUids are restricted.
+      allow update: if isSignedIn() &&
+        (isAdmin() || isOrganizationAdmin(resource.data.organizationId) || isBountyOwner(resource.data)) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['organizationId']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['ownerUid']) || isAdmin()) &&
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['reviewerUids']) ||
+          isAdmin() ||
+          isOrganizationAdmin(resource.data.organizationId)
+        );
+
+      allow delete: if false;
+    }
+
+    match /reports/{reportId} {
+      allow read: if true;
+      allow create: if isSignedIn() &&
+        !request.resource.data.keys().hasAny(['latestOracleExecution', 'latestOracleExecutionId']) &&
+        (!('researcherUid' in request.resource.data) || request.resource.data.researcherUid == request.auth.uid);
+
+      // Prevent browser clients from modifying authoritative Oracle execution fields or immutable links.
+      // Uses affectedKeys() so reports without latestOracleExecution can still be updated safely.
+      allow update: if isSignedIn() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'latestOracleExecution',
+          'latestOracleExecutionId',
+          'bountyId',
+          'researcherId'
+        ]) &&
+        (
+          ('researcherUid' in resource.data && resource.data.researcherUid == request.auth.uid) ||
+          ('bountyId' in resource.data && isAuthorizedReviewer(resource.data.bountyId))
+        );
+
+      allow delete: if false;
+    }
+
+    // Durable company review decision & idempotency records keyed by reportId.
+    // Separate from technical Oracle execution records.
+    match /review_decisions/{reportId} {
+      allow read: if true;
+
+      allow create: if isSignedIn() &&
+        request.resource.data.reportId == reportId &&
+        exists(/databases/$(database)/documents/reports/$(reportId)) &&
+        request.resource.data.bountyId == get(/databases/$(database)/documents/reports/$(reportId)).data.bountyId &&
+        isAuthorizedReviewer(request.resource.data.bountyId) &&
+        request.resource.data.decision in ['approved', 'rejected'] &&
+        request.resource.data.finalized == true &&
+        request.resource.data.reputationRewardStatus in ['not_applicable', 'pending'];
+
+      // Once finalized, decision/finalized/target fields cannot be changed.
+      // Only reputation reward state transitions (pending/failed -> pending/completed/failed) are permitted.
+      allow update: if isAuthorizedReviewer(resource.data.bountyId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'reportId',
+          'bountyId',
+          'researcherId',
+          'decision',
+          'finalized',
+          'decidedAt',
+          'reviewerId'
+        ]) &&
+        resource.data.decision == 'approved' &&
+        resource.data.reputationRewardStatus in ['pending', 'failed'] &&
+        request.resource.data.reputationRewardStatus in ['pending', 'completed', 'failed'];
+
+      allow delete: if false;
+
+      // Append-only audit history of reviewer decisions and reputation reward transitions.
+      match /history/{eventId} {
+        allow read: if true;
+        allow create: if exists(/databases/$(database)/documents/reports/$(reportId)) &&
+          isAuthorizedReviewer(get(/databases/$(database)/documents/reports/$(reportId)).data.bountyId);
+        allow update, delete: if false;
+      }
+    }
+  }
+}

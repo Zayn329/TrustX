@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+/**
+ * @title ProofRegistry
+ * @notice Anchors EIP-712 signed vulnerability proof hashes on-chain.
+ * @dev `anchoredProofs[proofHash]` only records on-chain whether a `proofHash` has been
+ *      anchored. The association of that `proofHash` with a specific `researcherDid` and
+ *      `bountyId` is emitted in `ProofAnchored` event logs and authoritatively attested
+ *      on-chain during payout via the Oracle's EIP-712 `OracleVerificationAttestation`
+ *      signature in `TrustBountyEscrow.releaseEscrow`.
+ */
 contract ProofRegistry {
     mapping(bytes32 => bool) public anchoredProofs;
     bytes32 private constant DOMAIN_TYPEHASH = keccak256('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)');

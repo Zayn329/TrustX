@@ -5,6 +5,7 @@ import { BlockchainEvent } from '../domain/types';
 
 const ESCROW_EVENTS = [
   parseAbiItem('event EscrowFunded(uint256 indexed escrowId, uint256 indexed bountyId, address company, uint256 amount)'),
+  parseAbiItem('event OracleAttestationVerified(uint256 indexed escrowId, bytes32 indexed reportIdHash, bytes32 indexed proofHash, address researcher, address oracleSigner, uint256 nonce)'),
   parseAbiItem('event EscrowReleased(uint256 indexed escrowId, address researcher, uint256 amount)'),
   parseAbiItem('event EscrowDisputed(uint256 indexed escrowId, address disputedBy)')
 ] as const;
@@ -12,7 +13,7 @@ const PROOF_EVENTS = [
   parseAbiItem('event ProofAnchored(bytes32 indexed proofHash, uint256 indexed bountyId, string researcherDid, address indexed signer, bytes signature, uint256 nonce)')
 ] as const;
 const REPUTATION_EVENTS = [
-  parseAbiItem('event ReputationUpdated(string did, uint256 newScore, uint256 increment)')
+  parseAbiItem('event ReputationUpdated(bytes32 indexed reportIdHash, string did, address indexed researcherAddress, uint256 newScore, uint256 increment)')
 ] as const;
 
 export interface LiveEscrowEventQuery {
@@ -22,6 +23,7 @@ export interface LiveEscrowEventQuery {
 
 function toEventType(eventName: string): BlockchainEvent['eventType'] {
   if (eventName === 'EscrowFunded') return 'EscrowDeposited';
+  if (eventName === 'OracleAttestationVerified') return 'VerificationRecorded';
   if (eventName === 'EscrowReleased') return 'EscrowReleased';
   if (eventName === 'ProofAnchored') return 'ProofAnchored';
   if (eventName === 'ReputationUpdated') return 'ReputationUpdated';
@@ -31,6 +33,9 @@ function toEventType(eventName: string): BlockchainEvent['eventType'] {
 function eventDetails(eventName: string, args: Record<string, unknown>): string {
   if (eventName === 'EscrowFunded') {
     return `Escrow ${String(args.escrowId)} funded for bounty ${String(args.bountyId)} with ${String(args.amount)} wei.`;
+  }
+  if (eventName === 'OracleAttestationVerified') {
+    return `Oracle attestation verified for escrow ${String(args.escrowId)} (signer ${String(args.oracleSigner)}).`;
   }
   if (eventName === 'EscrowReleased') {
     return `Escrow ${String(args.escrowId)} released to ${String(args.researcher)} for ${String(args.amount)} wei.`;
@@ -55,7 +60,7 @@ async function queryContractEvents(
   const logs = await publicClient.getLogs({ address: address as Address, fromBlock, toBlock: latestBlock });
   const blockTimestamps = new Map<bigint, string>();
 
-  return Promise.all(logs.map(async (log) => {
+  const events = await Promise.all(logs.map(async (log): Promise<BlockchainEvent | null> => {
     let decoded: { eventName: string; args: Record<string, unknown> } | null = null;
     for (const eventAbi of eventAbis) {
       try {
@@ -64,7 +69,7 @@ async function queryContractEvents(
         break;
       } catch { }
     }
-    if (!decoded) throw new Error(`Unknown event log ${log.transactionHash ?? 'without transaction hash'}`);
+    if (!decoded) return null;
     let timestamp = blockTimestamps.get(log.blockNumber);
     if (!timestamp) {
       const block = await publicClient.getBlock({ blockNumber: log.blockNumber });
@@ -83,6 +88,7 @@ async function queryContractEvents(
       details: eventDetails(decoded.eventName, decoded.args)
     } satisfies BlockchainEvent;
   }));
+  return events.filter((event): event is BlockchainEvent => event !== null);
 }
 
 /** Reads canonical Trust Engine contract logs directly from the configured Sepolia RPC. */

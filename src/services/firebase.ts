@@ -1,4 +1,5 @@
 import { initializeApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, type Auth } from 'firebase/auth';
 import { getFirestore, type Firestore } from 'firebase/firestore';
 
 // Firebase configuration from Vite environment variables
@@ -29,6 +30,7 @@ for (const varName of requiredEnvVars) {
 
 // Initialize Firebase only if all required variables are present
 let app: FirebaseApp | null = null;
+let auth: Auth | null = null;
 let db: Firestore | null = null;
 
 if (typeof window !== 'undefined') {
@@ -39,11 +41,12 @@ if (typeof window !== 'undefined') {
 
   if (allPresent) {
     app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
     db = getFirestore(app);
   } else {
     console.warn('Firebase initialization skipped due to missing environment variables.');
   }
 }
 
-export { app, db };
-export type { FirebaseApp, Firestore };
+export { app, auth, db };
+export type { FirebaseApp, Auth, Firestore };
