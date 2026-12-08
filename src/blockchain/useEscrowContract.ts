@@ -1,12 +1,13 @@
 import { useState, useEffect } from 'react';
 import { WalletState, INITIAL_WALLET_STATE } from './wagmiConfig';
 import { Eip712ProofPayload } from '../domain/cryptoUtils';
+import type { SignedOracleAttestation } from '../domain/types';
 import { isValidEthAddress, isConfiguredChain, blockchainConfig, REPUTATION_REGISTRY_ADDRESS, PROOF_REGISTRY_ADDRESS } from './config';
 import { walletClient, publicClient, checkEscrowDeployment, checkContractBytecode } from './viemClient';
 import { TRUST_BOUNTY_ESCROW_ABI } from './escrowAbi';
 import { REPUTATION_REGISTRY_ABI } from './reputationAbi';
 import { PROOF_REGISTRY_ABI } from './proofRegistryAbi';
-import { parseAbiItem, Address, encodeFunctionData, decodeEventLog, createPublicClient, custom, getAddress } from 'viem';
+import { parseAbiItem, Address, Hex, encodeFunctionData, decodeEventLog, createPublicClient, custom, getAddress } from 'viem';
 import { sepolia } from 'viem/chains';
 import { getPendingBlockchainTransactions, recordBlockchainTransaction, updateBlockchainTransaction } from './transactionJournal';
 
@@ -217,7 +218,7 @@ export function useEscrowContract() {
     }
   };
 
-  const releaseEscrowOnChain = async (escrowId: string, researcherAddress: string) => {
+  const releaseEscrowOnChain = async (signedAttestation: SignedOracleAttestation) => {
     setIsPending(true);
 
     if (!isValidEthAddress(blockchainConfig.trustBountyEscrowAddress)) {
@@ -225,15 +226,38 @@ export function useEscrowContract() {
       throw new Error('Invalid contract address');
     }
 
-    const parsedEscrowId = BigInt(escrowId);
-    if (parsedEscrowId <= 0n) {
+    const { attestation, researcherDid, signature } = signedAttestation || ({} as SignedOracleAttestation);
+    if (!attestation || !researcherDid?.trim() || !/^0x[a-fA-F0-9]+$/.test(signature || '')) {
       setIsPending(false);
-      throw new Error('Invalid escrow ID');
+      throw new Error('A valid signed Oracle EIP-712 attestation is required to release escrow');
     }
 
-    if (!isValidEthAddress(researcherAddress) || researcherAddress === '0x0000000000000000000000000000000000000000') {
+    const parsedEscrowId = BigInt(attestation.escrowId);
+    const parsedBountyId = BigInt(attestation.bountyId);
+    if (parsedEscrowId <= 0n || parsedBountyId <= 0n) {
+      setIsPending(false);
+      throw new Error('Invalid escrow ID or bounty ID in Oracle attestation');
+    }
+
+    const isBytes32 = (v?: string) => Boolean(v && /^0x[a-fA-F0-9]{64}$/.test(v) && !/^0x0{64}$/.test(v));
+    if (!isBytes32(attestation.reportIdHash) || !isBytes32(attestation.proofHash) || !isBytes32(attestation.researcherDidHash)) {
+      setIsPending(false);
+      throw new Error('Invalid report, proof, or DID hash in Oracle attestation');
+    }
+
+    if (!isValidEthAddress(attestation.researcherAddress) || attestation.researcherAddress === '0x0000000000000000000000000000000000000000') {
       setIsPending(false);
       throw new Error('Invalid researcher address');
+    }
+
+    if (attestation.verdict !== 1) {
+      setIsPending(false);
+      throw new Error('Oracle attestation verdict is not reproduced (verdict=1)');
+    }
+
+    if (Math.floor(Date.now() / 1000) > attestation.deadline) {
+      setIsPending(false);
+      throw new Error('Oracle attestation has expired; re-run Oracle verification to obtain a fresh attestation');
     }
 
     if (!wallet.isConnected || !wallet.address) {
@@ -257,10 +281,25 @@ export function useEscrowContract() {
         throw new Error('Connected wallet account changed. Reconnect TrustX and try again.');
       }
 
+      const normalizedResearcher = getAddress(attestation.researcherAddress) as Address;
       const data = encodeFunctionData({
         abi: TRUST_BOUNTY_ESCROW_ABI,
         functionName: 'releaseEscrow',
-        args: [parsedEscrowId, getAddress(researcherAddress) as Address]
+        args: [
+          {
+            escrowId: parsedEscrowId,
+            bountyId: parsedBountyId,
+            reportIdHash: attestation.reportIdHash as Hex,
+            proofHash: attestation.proofHash as Hex,
+            researcherDidHash: attestation.researcherDidHash as Hex,
+            researcherAddress: normalizedResearcher,
+            verdict: attestation.verdict,
+            nonce: BigInt(attestation.nonce),
+            deadline: BigInt(attestation.deadline)
+          },
+          researcherDid,
+          signature as Hex
+        ]
       });
       // Match the direct injected-provider transaction flow used by arbitration actions.
       // This lets the wallet handle submission, including delegated-account policies.
@@ -280,7 +319,11 @@ export function useEscrowContract() {
         contractAddress: blockchainConfig.trustBountyEscrowAddress,
         submittedAt: new Date().toISOString(),
         state: 'submitted',
-        arguments: { escrowId, researcherAddress }
+        arguments: {
+          escrowId: attestation.escrowId,
+          researcherAddress: normalizedResearcher,
+          reportIdHash: attestation.reportIdHash
+        }
       });
       const receiptClient = createPublicClient({ chain: sepolia, transport: custom(window.ethereum!) });
       const receipt = await receiptClient.waitForTransactionReceipt({ hash });
@@ -300,6 +343,16 @@ export function useEscrowContract() {
         .find((decoded) => decoded?.eventName === 'EscrowReleased');
       if (!event || event.eventName !== 'EscrowReleased') throw new Error('EscrowReleased event not found in receipt');
 
+      const reputationEvent = receipt.logs
+        .map((log) => {
+          try {
+            return decodeEventLog({ abi: REPUTATION_REGISTRY_ABI, data: log.data, topics: log.topics });
+          } catch {
+            return null;
+          }
+        })
+        .find((decoded) => decoded?.eventName === 'ReputationUpdated');
+
       updateBlockchainTransaction(hash, 'confirmed');
       setIsPending(false);
       return {
@@ -308,7 +361,15 @@ export function useEscrowContract() {
         escrowId: event.args.escrowId.toString(),
         researcher: event.args.researcher,
         amount: event.args.amount.toString(),
-        blockNumber: receipt.blockNumber.toString()
+        blockNumber: receipt.blockNumber.toString(),
+        reputationNewScore:
+          reputationEvent && reputationEvent.eventName === 'ReputationUpdated'
+            ? reputationEvent.args.newScore.toString()
+            : undefined,
+        reputationIncrement:
+          reputationEvent && reputationEvent.eventName === 'ReputationUpdated'
+            ? reputationEvent.args.increment.toString()
+            : undefined
       };
     } catch (err) {
       if (err instanceof Error && err.message.includes('timeout')) {
@@ -492,11 +553,11 @@ export function useEscrowContract() {
     throw new Error('Wallet not connected');
   };
 
-  const updateReputationOnChain = async (did: string, increment: number) => {
+  const updateReputationOnChain = async (reportIdHash: string, did: string, researcherAddress: string) => {
     if (!isValidEthAddress(REPUTATION_REGISTRY_ADDRESS)) {
       throw new Error('Reputation registry address is not configured');
     }
-    if (!did.trim() || !Number.isInteger(increment) || increment <= 0) {
+    if (!/^0x[a-fA-F0-9]{64}$/.test(reportIdHash) || !did.trim() || !isValidEthAddress(researcherAddress)) {
       throw new Error('Invalid reputation update');
     }
     if (!wallet.isConnected || !wallet.address || !isWalletOnConfiguredChain()) {
@@ -505,10 +566,11 @@ export function useEscrowContract() {
     await checkContractBytecode(REPUTATION_REGISTRY_ADDRESS);
     const client = walletClient();
     if (!client) throw new Error('Unable to initialize wallet client');
+    const normalizedResearcher = getAddress(researcherAddress) as Address;
     const data = encodeFunctionData({
       abi: REPUTATION_REGISTRY_ABI,
       functionName: 'updateReputation',
-      args: [did, BigInt(increment)]
+      args: [reportIdHash as Hex, did, normalizedResearcher]
     });
     const hash = await client.sendTransaction({
       account: wallet.address as Address,
@@ -522,7 +584,7 @@ export function useEscrowContract() {
       contractAddress: REPUTATION_REGISTRY_ADDRESS,
       submittedAt: new Date().toISOString(),
       state: 'submitted',
-      arguments: { did, increment: String(increment) }
+      arguments: { reportIdHash, did, researcherAddress: normalizedResearcher }
     });
     const receiptClient = createPublicClient({ chain: sepolia, transport: custom(window.ethereum!) });
     const receipt = await receiptClient.waitForTransactionReceipt({ hash });

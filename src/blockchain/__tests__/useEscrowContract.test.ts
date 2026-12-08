@@ -45,7 +45,29 @@ describe('useEscrowContract (Web3 Provider & Escrow Hook)', () => {
     const { result } = renderHook(() => useEscrowContract());
 
     await expect(
-      result.current.releaseEscrowOnChain('1', '0x1111111111111111111111111111111111111111')
+      result.current.releaseEscrowOnChain({
+        domain: {
+          name: 'TrustXOracleAttestation',
+          version: '1',
+          chainId: 11155111,
+          verifyingContract: '0x2222222222222222222222222222222222222222'
+        },
+        attestation: {
+          escrowId: '1',
+          bountyId: '101',
+          reportIdHash: `0x${'1'.repeat(64)}`,
+          proofHash: `0x${'2'.repeat(64)}`,
+          researcherDidHash: `0x${'3'.repeat(64)}`,
+          researcherAddress: '0x1111111111111111111111111111111111111111',
+          verdict: 1,
+          nonce: '1001',
+          deadline: Math.floor(Date.now() / 1000) + 3600
+        },
+        researcherDid: 'did:trust:0x1111111111111111111111111111111111111111',
+        signature: `0x${'a'.repeat(130)}`,
+        signerAddress: '0x3333333333333333333333333333333333333333',
+        signedAt: new Date().toISOString()
+      })
     ).rejects.toThrow('Wallet not connected');
   });
 });

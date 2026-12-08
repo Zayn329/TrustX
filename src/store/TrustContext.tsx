@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, ReactNode, useEffect } from 'react';
+import React, { createContext, useContext, useState, ReactNode, useEffect, useRef } from 'react';
 import {
   Identity,
   Bounty,
@@ -9,7 +9,9 @@ import {
   Escrow,
   BlockchainEvent,
   Dispute,
-  SybilRiskSignal
+  SybilRiskSignal,
+  StructuredPocDescriptor,
+  ReviewDecisionRecord
 } from '../domain/types';
 import {
   INITIAL_IDENTITIES,
@@ -23,21 +25,40 @@ import {
   INITIAL_DISPUTES,
   INITIAL_SYBIL_RISK
 } from '../domain/mockData';
-import { getBounties, createBounty, updateBounty, getReports, createReport } from '../services/firestoreService';
+import {
+  getBounties,
+  createBounty,
+  updateBounty,
+  getReports,
+  createReport,
+  updateReport,
+  getReviewDecisions,
+  claimReviewDecision,
+  FirestoreNotConfiguredError
+} from '../services/firestoreService';
+import { auth } from '../services/firebase';
+import { isValidEvmAddress, validateEscrowPayout } from '../domain/payoutValidation';
 import { usdcToEth, generateOnChainIdFromFirestoreId, getDemoUsdcPerEth } from '../services/conversionService';
 import { useEscrowContract } from '../blockchain/useEscrowContract';
-import { runSandboxEvaluation } from '../../oracle/sandboxRunner';
+import {
+  fetchReportExecutions,
+  OracleClientError,
+  runSandboxEvaluation,
+  type SandboxExecutionResult
+} from '../../oracle/sandboxRunner';
 import { sha256 } from '../domain/cryptoUtils';
 import { useArbitrationStore } from './useArbitrationStore';
 
 interface NewSubmissionPayload {
   bountyId: string;
   researcherId: string;
+  researcherWalletAddress?: string;
   title: string;
   vulnerabilityType: string;
   severity: VulnerabilityReport['severity'];
   description: string;
   reproductionSteps: string;
+  pocDescriptor?: StructuredPocDescriptor;
   impact: string;
   evidence: string;
   createdAt: string;
@@ -55,6 +76,10 @@ interface TrustContextType {
   disputes: Dispute[];
   sybilRisks: SybilRiskSignal[];
   currentResearcher: Identity;
+  connectedWalletAddress: string | null;
+  oracleExecutionsByReport: Record<string, SandboxExecutionResult[]>;
+  verifyingReportIds: Record<string, boolean>;
+  reviewDecisionsByReport: Record<string, ReviewDecisionRecord>;
   // UI state for modals
   createBountyModalOpen: boolean;
   createBountyForm: Omit<Bounty, 'id'>;
@@ -65,9 +90,11 @@ interface TrustContextType {
   fundEscrowError: string | null;
   // Functions
   submitVulnerability: (payload: NewSubmissionPayload) => Promise<void>;
-  verifySubmission: (reportId: string, isApproved: boolean, notes: string) => Promise<void>;
+  verifySubmission: (reportId: string, isApproved?: boolean, notes?: string) => Promise<SandboxExecutionResult | void>;
+  reviewSubmission: (reportId: string, isApproved: boolean, notes: string) => Promise<void>;
+  loadReportExecutions: (reportId: string) => Promise<void>;
   raiseDispute: (reportId: string, reason: string, evidence: string) => Promise<void>;
-  releaseEscrow: (bountyId: string, researcherAddress: string) => Promise<void>;
+  releaseEscrow: (bountyId: string, researcherAddress: string, reportId?: string) => Promise<void>;
   openCreateBountyModal: () => void;
   closeCreateBountyModal: () => void;
   handleCreateBounty: (formData: Omit<Bounty, 'id'>) => Promise<void>;
@@ -87,6 +114,11 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const [blockchainEvents, setBlockchainEvents] = useState<BlockchainEvent[]>(INITIAL_BLOCKCHAIN_EVENTS);
   const [disputes, setDisputes] = useState<Dispute[]>(INITIAL_DISPUTES);
   const [sybilRisks] = useState<SybilRiskSignal[]>(INITIAL_SYBIL_RISK);
+  const [oracleExecutionsByReport, setOracleExecutionsByReport] = useState<Record<string, SandboxExecutionResult[]>>({});
+  const [verifyingReportIds, setVerifyingReportIds] = useState<Record<string, boolean>>({});
+  const [reviewDecisionsByReport, setReviewDecisionsByReport] = useState<Record<string, ReviewDecisionRecord>>({});
+  const inFlightReviewsRef = useRef<Set<string>>(new Set());
+  const localReviewDecisionsRef = useRef<Record<string, ReviewDecisionRecord>>({});
   // Create bounty modal state
   const [createBountyModalOpen, setCreateBountyModalOpen] = useState(false);
   const [createBountyForm, setCreateBountyForm] = useState<Omit<Bounty, 'id'>>({
@@ -123,7 +155,6 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     createEscrowOnChain,
     raiseDisputeOnChain,
     releaseEscrowOnChain,
-    updateReputationOnChain,
     signTypedDataProof,
     anchorProofOnChain
   } = useEscrowContract();
@@ -153,6 +184,21 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         console.log('[TrustContext] Loaded reports from Firestore:', fetchedReports.length);
         console.log('[TrustContext] Loaded report IDs:', fetchedReports.map(r => r.id));
         setReports(fetchedReports);
+        const hydrated: Record<string, SandboxExecutionResult[]> = {};
+        for (const r of fetchedReports) {
+          if (r.latestOracleExecution) {
+            hydrated[r.id] = [{
+              ...r.latestOracleExecution,
+              status: r.latestOracleExecution.executionStatus === 'completed' && r.latestOracleExecution.verdict === 'reproduced'
+                ? 'passed'
+                : 'failed',
+              executionMode: 'remote_oracle'
+            }];
+          }
+        }
+        if (Object.keys(hydrated).length > 0) {
+          setOracleExecutionsByReport(prev => ({ ...hydrated, ...prev }));
+        }
       } catch (err) {
         console.error('[TrustContext] Failed to load reports from Firestore, falling back to mock data:', err);
         // Fallback to mock data
@@ -160,8 +206,45 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       }
     };
 
+    const loadDecisions = async () => {
+      try {
+        const fetchedDecisions = await getReviewDecisions();
+        if (fetchedDecisions.length === 0) return;
+
+        const decisionMap: Record<string, ReviewDecisionRecord> = {};
+        const persistedVerifications: Verification[] = [];
+        for (const d of fetchedDecisions) {
+          decisionMap[d.reportId] = d;
+          localReviewDecisionsRef.current[d.reportId] = d;
+          persistedVerifications.push({
+            id: `ver-${d.reportId}`,
+            contributionId: d.reportId,
+            verifierId: d.reviewerId,
+            verifierName: d.reviewerName,
+            status: d.decision === 'approved' ? 'valid' : 'invalid',
+            notes: d.notes,
+            verifiedAt: d.decidedAt
+          });
+        }
+
+        setReviewDecisionsByReport(prev => ({ ...prev, ...decisionMap }));
+        setVerifications(prev => {
+          const byContribution = new Map(prev.map(v => [v.contributionId, v]));
+          for (const v of persistedVerifications) {
+            byContribution.set(v.contributionId, v);
+          }
+          return Array.from(byContribution.values());
+        });
+      } catch (err) {
+        if (!(err instanceof FirestoreNotConfiguredError)) {
+          console.error('[TrustContext] Failed to load review decisions from Firestore:', err);
+        }
+      }
+    };
+
     loadBounties();
     loadReports();
+    loadDecisions();
   }, []);
 
   /**
@@ -179,11 +262,13 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     const newReport: Omit<VulnerabilityReport, 'id'> = {
       bountyId: payload.bountyId,
       researcherId: payload.researcherId,
+      ...(payload.researcherWalletAddress ? { researcherWalletAddress: payload.researcherWalletAddress } : {}),
       title: payload.title,
       vulnerabilityType: payload.vulnerabilityType,
       severity: payload.severity,
       description: payload.description,
       reproductionSteps: payload.reproductionSteps,
+      ...(payload.pocDescriptor ? { pocDescriptor: payload.pocDescriptor } : {}),
       impact: payload.impact,
       evidence: payload.evidence,
       createdAt: nowIso
@@ -215,7 +300,13 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         proofNonce
       );
 
-      setReports(prev => [reportWithId, ...prev]);
+      try {
+        await updateReport(reportId, { proofHash });
+      } catch {
+        // Non-fatal if Firestore report update is unavailable in local fallback
+      }
+
+      setReports(prev => [{ ...reportWithId, proofHash }, ...prev]);
       setProofs(prev => [{
         id: `proof-${reportId}`,
         contributionId: reportId,
@@ -243,81 +334,228 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
   };
 
+  const loadReportExecutions = async (reportId: string) => {
+    try {
+      const executions = await fetchReportExecutions(reportId);
+      if (executions.length > 0) {
+        setOracleExecutionsByReport(prev => ({
+          ...prev,
+          [reportId]: executions
+        }));
+      }
+    } catch {
+      // Preserve existing hydrated/local records if Oracle backend is offline or unauthenticated
+    }
+  };
+
   /**
-   * Verifies submission on-chain, updating portable reputation and releasing escrow funds.
+   * Initiates technical Oracle verification for a report.
+   * Technical verification NEVER automatically approves/rejects a report or releases escrow.
    */
-  const verifySubmission = async (reportId: string, isApproved: boolean, notes: string) => {
-    const nowIso = new Date().toISOString();
+  const verifySubmission = async (reportId: string) => {
     const report = reports.find(r => r.id === reportId);
     if (!report) return;
 
-    const technicalResult = await runSandboxEvaluation(report.reproductionSteps);
-    const technicallyApproved = technicalResult.status === 'passed';
-    if (technicallyApproved !== isApproved) {
-      throw new Error(`Verifier result is ${technicalResult.status}; manual decision does not match technical evidence`);
-    }
+    setVerifyingReportIds(prev => ({ ...prev, [reportId]: true }));
+    try {
+      const technicalResult = await runSandboxEvaluation(report.reproductionSteps, {
+        reportId: report.id,
+        researcherId: report.researcherId
+      });
 
-    let reputationResult: Awaited<ReturnType<typeof updateReputationOnChain>> | null = null;
-    if (isApproved) {
-      reputationResult = await updateReputationOnChain(report.researcherId, 3);
-    }
+      setOracleExecutionsByReport(prev => ({
+        ...prev,
+        [reportId]: [technicalResult, ...(prev[reportId] || [])]
+      }));
 
-    setVerifications(prev =>
-      prev.map(v =>
-        v.contributionId === reportId
-          ? {
-              ...v,
-              status: isApproved ? 'valid' : 'invalid',
-              notes,
-              verifiedAt: nowIso
-            }
-          : v
-      )
-    );
-
-    if (isApproved) {
-      const bounty = bounties.find(b => b.id === report.bountyId);
-      setIdentities(prev =>
-        prev.map(id => {
-          if (id.id === report.researcherId) {
-            const rewardAmt = bounty ? bounty.rewardAmount : 5000;
-            return {
-              ...id,
-              trustScore: Math.min(100, id.trustScore + 3),
-              verifiedContributionsCount: id.verifiedContributionsCount + 1,
-              successfulBountiesCount: id.successfulBountiesCount + 1,
-              totalRewardsEarned: id.totalRewardsEarned + rewardAmt
-            };
-          }
-          return id;
-        })
+      setReports(prev =>
+        prev.map(r =>
+          r.id === reportId
+            ? {
+                ...r,
+                latestOracleExecutionId: technicalResult.executionId,
+                latestOracleExecution: {
+                  executionId: technicalResult.executionId,
+                  reportId: technicalResult.reportId,
+                  bountyId: technicalResult.bountyId,
+                  researcherId: technicalResult.researcherId,
+                  reviewerId: technicalResult.reviewerId,
+                  scenarioId: technicalResult.scenarioId,
+                  schemaVersion: technicalResult.schemaVersion,
+                  executionStatus: technicalResult.executionStatus,
+                  verdict: technicalResult.verdict,
+                  coveragePercentage: technicalResult.coveragePercentage,
+                  coverageMetric: technicalResult.coverageMetric,
+                  executedAssertions: technicalResult.executedAssertions,
+                  totalAssertions: technicalResult.totalAssertions,
+                  logs: technicalResult.logs,
+                  vulnerabilityCategory: technicalResult.vulnerabilityCategory,
+                  executedAt: technicalResult.executedAt,
+                  errorMessage: technicalResult.errorMessage,
+                  ...(technicalResult.attestation ? { attestation: technicalResult.attestation } : {})
+                }
+              }
+            : r
+        )
       );
 
-      // Verification is an application-level decision. The current escrow contract
-      // does not authorize release from this result; payout must be an explicit,
-      // receipt-confirmed company transaction through the escrow hook.
-      if (reputationResult) {
-        setReputationEvents(prev => [{
-          id: `${reputationResult!.txHash}:0`,
-          researcherId: report.researcherId,
-          delta: Number(reputationResult!.increment),
-          reason: `Technical verification approved for ${report.id}`,
-          timestamp: nowIso,
-          txHash: reputationResult!.txHash,
-          source: 'receipt'
-        }, ...prev]);
-        setBlockchainEvents(prev => [{
-          id: `${reputationResult!.txHash}:0`,
-          eventType: 'ReputationUpdated',
-          txHash: reputationResult!.txHash,
-          blockNumber: Number(reputationResult!.blockNumber),
-          timestamp: nowIso,
-          actor: wallet.address || report.researcherId,
-          status: 'confirmed',
-          source: 'receipt',
-          details: `Reputation updated for ${reputationResult!.did}; score ${reputationResult!.newScore}.`
-        }, ...prev]);
+      return technicalResult;
+    } catch (err) {
+      if (err instanceof OracleClientError && err.executionResult) {
+        const failedResult = err.executionResult;
+        setOracleExecutionsByReport(prev => ({
+          ...prev,
+          [reportId]: [failedResult, ...(prev[reportId] || [])]
+        }));
       }
+      throw err;
+    } finally {
+      setVerifyingReportIds(prev => ({ ...prev, [reportId]: false }));
+    }
+  };
+
+  /**
+   * Explicit company reviewer approval or rejection, separated from Oracle execution and escrow payout.
+   *
+   * Idempotency & Phase 3 limitation:
+   * - Uses an atomic Firestore transaction on `review_decisions/{reportId}` plus an in-flight guard
+   *   to prevent duplicate approvals, concurrent race conditions, and repeated researcher stat increments.
+   * - Tracks reputation reward status (`not_applicable` | `pending` | `completed` | `failed`) so failed
+   *   on-chain transactions can be retried safely without re-awarding completed rewards.
+   * - Remaining limitation: `TrustBountyEscrow.sol` does not yet enforce per-reportId on-chain
+   *   idempotency for reputation updates; exactly-once on-chain enforcement requires Phase 3 contract changes.
+   */
+  const reviewSubmission = async (reportId: string, isApproved: boolean, notes: string) => {
+    const report = reports.find(r => r.id === reportId);
+    if (!report) {
+      throw new Error('Report not found');
+    }
+
+    if (inFlightReviewsRef.current.has(reportId)) {
+      throw new Error(`Review submission for report ${reportId} is already in progress.`);
+    }
+
+    inFlightReviewsRef.current.add(reportId);
+
+    try {
+      const nowIso = new Date().toISOString();
+      // Phase 3: On-chain reputation is updated atomically inside TrustBountyEscrow.releaseEscrow()
+      // with fixed contract-enforced scoring policy (never via an arbitrary frontend increment).
+      const hasOnChainReputation = false;
+      const reviewerId = auth?.currentUser?.uid || wallet.address || 'company-reviewer';
+      const reviewerName = 'Company Reviewer';
+
+      let claimResult: { action: 'claimed_decision' | 'retry_reputation'; record: ReviewDecisionRecord };
+      try {
+        claimResult = await claimReviewDecision({
+          reportId,
+          bountyId: report.bountyId,
+          researcherId: report.researcherId,
+          isApproved,
+          notes,
+          reviewerId,
+          reviewerName,
+          hasOnChainReputation
+        });
+      } catch (err) {
+        if (!(err instanceof FirestoreNotConfiguredError)) {
+          throw err;
+        }
+        const existing = localReviewDecisionsRef.current[reportId];
+        const requestedDecision = isApproved ? 'approved' : 'rejected';
+
+        if (!existing) {
+          const initialStatus: ReviewDecisionRecord['reputationRewardStatus'] = isApproved
+            ? hasOnChainReputation
+              ? 'pending'
+              : 'not_applicable'
+            : 'not_applicable';
+          const record: ReviewDecisionRecord = {
+            reportId,
+            bountyId: report.bountyId,
+            researcherId: report.researcherId,
+            decision: requestedDecision,
+            notes,
+            reviewerId,
+            reviewerName,
+            decidedAt: nowIso,
+            finalized: true,
+            reputationRewardStatus: initialStatus,
+            reputationUpdatedAt: nowIso,
+            statsAwarded: isApproved
+          };
+          localReviewDecisionsRef.current[reportId] = record;
+          claimResult = { action: 'claimed_decision', record };
+        } else {
+          if (existing.decision !== requestedDecision) {
+            throw new Error(
+              `Review decision for report ${reportId} is already finalized as "${existing.decision}".`
+            );
+          }
+          if (
+            existing.decision === 'rejected' ||
+            existing.reputationRewardStatus === 'completed' ||
+            existing.reputationRewardStatus === 'not_applicable'
+          ) {
+            throw new Error(`Review decision for report ${reportId} has already been finalized.`);
+          }
+          if (existing.reputationRewardStatus === 'pending') {
+            throw new Error(`Reputation reward processing is already in progress for report ${reportId}.`);
+          }
+          const updated: ReviewDecisionRecord = {
+            ...existing,
+            reputationRewardStatus: 'pending',
+            reputationError: '',
+            reputationUpdatedAt: nowIso
+          };
+          localReviewDecisionsRef.current[reportId] = updated;
+          claimResult = { action: 'retry_reputation', record: updated };
+        }
+      }
+
+      const claimedRecord = claimResult.record;
+      localReviewDecisionsRef.current[reportId] = claimedRecord;
+      setReviewDecisionsByReport(prev => ({ ...prev, [reportId]: claimedRecord }));
+
+      // Reflect the persisted decision in verifications state immediately.
+      setVerifications(prev => {
+        const nextVerification: Verification = {
+          id: `ver-${reportId}`,
+          contributionId: reportId,
+          verifierId: claimedRecord.reviewerId,
+          verifierName: claimedRecord.reviewerName,
+          status: claimedRecord.decision === 'approved' ? 'valid' : 'invalid',
+          notes: claimedRecord.notes,
+          verifiedAt: claimedRecord.decidedAt
+        };
+        const exists = prev.some(v => v.contributionId === reportId);
+        return exists
+          ? prev.map(v => (v.contributionId === reportId ? nextVerification : v))
+          : [nextVerification, ...prev];
+      });
+
+      // Local reviewer statistics are recorded on initial approval; on-chain reputation
+      // is awarded atomically when TrustBountyEscrow.releaseEscrow() executes.
+      if (claimResult.action === 'claimed_decision' && isApproved) {
+        const bounty = bounties.find(b => b.id === report.bountyId);
+        setIdentities(prev =>
+          prev.map(id => {
+            if (id.id === report.researcherId) {
+              const rewardAmt = bounty ? bounty.rewardAmount : 5000;
+              return {
+                ...id,
+                trustScore: Math.min(100, id.trustScore + 3),
+                verifiedContributionsCount: id.verifiedContributionsCount + 1,
+                successfulBountiesCount: id.successfulBountiesCount + 1,
+                totalRewardsEarned: id.totalRewardsEarned + rewardAmt
+              };
+            }
+            return id;
+          })
+        );
+      }
+    } finally {
+      inFlightReviewsRef.current.delete(reportId);
     }
   };
 
@@ -370,11 +608,37 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setBlockchainEvents(prev => [blkEvent, ...prev]);
   };
 
-  const releaseEscrow = async (bountyId: string, researcherAddress: string) => {
+  const releaseEscrow = async (bountyId: string, researcherAddress: string, reportId?: string) => {
     const bounty = bounties.find((item) => item.id === bountyId);
     if (!bounty) throw new Error('Bounty not found');
     if (!/^\d+$/.test(bounty.escrowId)) {
       throw new Error('A confirmed on-chain escrow ID is required before release');
+    }
+
+    if (!isValidEvmAddress(researcherAddress)) {
+      throw new Error('Researcher does not have a valid registered Ethereum wallet address for payout.');
+    }
+
+    if (wallet.address && researcherAddress.trim().toLowerCase() === wallet.address.toLowerCase()) {
+      throw new Error('Payout rejected: researcher payout address cannot equal the connected company wallet.');
+    }
+
+    const targetReport = reportId
+      ? reports.find((item) => item.id === reportId)
+      : reports.find((item) => item.bountyId === bountyId && Boolean(item.latestOracleExecution?.attestation));
+
+    if (reportId) {
+      const researcher = targetReport ? identities.find((item) => item.id === targetReport.researcherId) : undefined;
+      const payoutCheck = validateEscrowPayout({
+        report: targetReport,
+        bounty,
+        researcher,
+        candidateAddress: researcherAddress,
+        connectedCompanyWallet: wallet.address
+      });
+      if (!payoutCheck.valid) {
+        throw new Error(payoutCheck.error);
+      }
     }
 
     // Never submit a second payout when local state already says it was released.
@@ -385,8 +649,23 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       throw new Error(`Escrow status is '${bounty.escrowStatus || 'unset'}', so a new payout was not submitted. If a release transaction already succeeded, synchronize its confirmed transaction with Firestore first.`);
     }
 
-    // The on-chain function returns only after a successful receipt and EscrowReleased event.
-    const result = await releaseEscrowOnChain(bounty.escrowId, researcherAddress);
+    const signedAttestation =
+      (targetReport
+        ? oracleExecutionsByReport[targetReport.id]?.find((exec) => Boolean(exec.attestation))?.attestation
+        : undefined) ?? targetReport?.latestOracleExecution?.attestation;
+
+    if (!signedAttestation) {
+      throw new Error('A valid EIP-712 Oracle attestation is required before releasing escrow.');
+    }
+    if (signedAttestation.attestation.escrowId !== bounty.escrowId) {
+      throw new Error('Oracle attestation escrowId does not match the bounty escrowId.');
+    }
+    if (signedAttestation.attestation.researcherAddress.toLowerCase() !== researcherAddress.trim().toLowerCase()) {
+      throw new Error('Oracle attestation researcherAddress does not match the payout address.');
+    }
+
+    // The on-chain function returns only after a successful receipt, atomic ReputationRegistry update, and EscrowReleased event.
+    const result = await releaseEscrowOnChain(signedAttestation);
     const nowIso = new Date().toISOString();
 
     // Persist first. If this fails, surface the confirmed transaction hash so the
@@ -436,7 +715,28 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       status: 'confirmed',
       source: 'receipt',
       details: `Escrow ${result.escrowId} released to ${result.researcher} for ${result.amount} wei.`
-    }, ...prev]);
+    }, ...(result.reputationNewScore && targetReport ? [{
+      id: `${result.txHash}:rep`,
+      eventType: 'ReputationUpdated' as const,
+      txHash: result.txHash,
+      blockNumber: Number(result.blockNumber),
+      timestamp: nowIso,
+      actor: result.researcher,
+      status: 'confirmed' as const,
+      source: 'receipt' as const,
+      details: `Atomic reputation updated for ${targetReport.researcherId}; score ${result.reputationNewScore}.`
+    }] : []), ...prev]);
+    if (result.reputationNewScore && targetReport) {
+      setReputationEvents((prev) => [{
+        id: `${result.txHash}:rep`,
+        researcherId: targetReport.researcherId,
+        delta: Number(result.reputationIncrement || 3),
+        reason: `Escrow released for verified report ${targetReport.id}`,
+        timestamp: nowIso,
+        txHash: result.txHash,
+        source: 'receipt'
+      }, ...prev]);
+    }
   };
 
   const openCreateBountyModal = () => {
@@ -667,8 +967,14 @@ export const TrustProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         disputes,
         sybilRisks,
         currentResearcher,
+        connectedWalletAddress: wallet.address,
+        oracleExecutionsByReport,
+        verifyingReportIds,
+        reviewDecisionsByReport,
         submitVulnerability,
         verifySubmission,
+        reviewSubmission,
+        loadReportExecutions,
         raiseDispute,
         releaseEscrow,
         createBountyModalOpen,
